@@ -3,7 +3,9 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { InvalidGrantError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { AccessDeniedError, InvalidGrantError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { authenticateClient } from "@modelcontextprotocol/sdk/server/auth/middleware/clientAuth.js";
+import type { Request, Response } from "express";
 import { databasePath, openDatabase } from "./db/client.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import { SqliteOAuthClientsStore, SqliteOAuthStore } from "./oauth-store.js";
@@ -25,6 +27,7 @@ try {
   testExpiredTokenCleanup(join(root, "expiration"));
   testTransactionalTokenRotation(join(root, "rotation"));
   await testProviderRestartRotationAndRevocation(join(root, "provider"));
+  await testConfidentialPersistentLinking(join(root, "persistent-linking"));
 } finally {
   await rm(root, { recursive: true, force: true });
 }
@@ -250,4 +253,109 @@ async function testProviderRestartRotationAndRevocation(stateDir: string): Promi
 
 function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("base64url");
+}
+
+async function testConfidentialPersistentLinking(stateDir: string): Promise<void> {
+  const googleOrigin = "https://oauth-redirect.googleusercontent.com";
+  const callback = `${googleOrigin}/r/fixture`;
+  const config = { ...oauthConfig, allowedRedirectHosts: ["chatgpt.com", new URL(callback).hostname] };
+  const enabled = { ...config, persistentLinkingRedirectOrigins: [googleOrigin] };
+  const now = Math.floor(Date.now() / 1000);
+  const originalExpiry = now - 1;
+  const metadata = {
+    redirect_uris: [callback],
+    token_endpoint_auth_method: "client_secret_post",
+    client_secret: "synthetic-client-secret",
+    client_secret_expires_at: originalExpiry,
+  };
+  const store = new SqliteOAuthStore(stateDir);
+  const defaults = new SqliteOAuthClientsStore(store, config.allowedRedirectHosts);
+  const optIn = new SqliteOAuthClientsStore(store, config.allowedRedirectHosts, [googleOrigin]);
+  const legacyRequest = { ...metadata, devspacePersistentLinking: true };
+  const legacy = defaults.registerClient(legacyRequest);
+  const client = optIn.registerClient(metadata);
+  try {
+    assert.equal(legacy.client_secret_expires_at, originalExpiry);
+    assert.equal(optIn.getClient(legacy.client_id)?.client_secret_expires_at, originalExpiry);
+    assert.equal(client.client_secret_expires_at, 0);
+    assert.equal(defaults.getClient(client.client_id)?.client_secret_expires_at, originalExpiry);
+    assert.equal(store.getClient(client.client_id)?.client_secret_expires_at, originalExpiry);
+
+    const mixed = optIn.registerClient({ ...metadata, redirect_uris: [callback, redirectUri] });
+    assert.equal(mixed.client_secret_expires_at, originalExpiry);
+    const otherPort = optIn.registerClient({
+      ...metadata, redirect_uris: [`${googleOrigin}:8443/r/fixture`],
+    });
+    assert.equal(otherPort.client_secret_expires_at, originalExpiry);
+    const publicClient = optIn.registerClient({ redirect_uris: [callback], token_endpoint_auth_method: "none" });
+    assert.equal(publicClient.client_secret_expires_at, undefined);
+
+    const googleOrigins = [
+      googleOrigin,
+      "https://oauth-redirect-sandbox.googleusercontent.com",
+      "https://oauth-redirect-test.googleusercontent.com",
+    ];
+    const googleCallbacks = googleOrigins.flatMap((origin) => [`${origin}/r/fixture`, `${origin}/a/fixture`]);
+    const allGoogleHosts = [...config.allowedRedirectHosts, ...googleOrigins.map((origin) => new URL(origin).hostname)];
+    const partialGoogle = new SqliteOAuthClientsStore(store, allGoogleHosts, [googleOrigin]);
+    const allGoogle = new SqliteOAuthClientsStore(store, allGoogleHosts, googleOrigins);
+    const partialMultiOrigin = partialGoogle.registerClient({ ...metadata, redirect_uris: googleCallbacks });
+    assert.equal(partialMultiOrigin.client_secret_expires_at, originalExpiry);
+    assert.equal(allGoogle.getClient(partialMultiOrigin.client_id)?.client_secret_expires_at, originalExpiry);
+    const fullMultiOrigin = allGoogle.registerClient({ ...metadata, redirect_uris: googleCallbacks });
+    assert.equal(fullMultiOrigin.client_secret_expires_at, 0);
+    assert.equal(allGoogle.getClient(fullMultiOrigin.client_id)?.client_secret_expires_at, 0);
+    assert.equal(partialGoogle.getClient(fullMultiOrigin.client_id)?.client_secret_expires_at, originalExpiry);
+    assert.equal(store.getClient(fullMultiOrigin.client_id)?.client_secret_expires_at, originalExpiry);
+
+    store.saveRefreshToken(hashToken("fixture-refresh"), {
+      clientId: client.client_id, scopes: ["devspace"], expiresAt: now + 60, resource: mcpUrl.href,
+    });
+  } finally {
+    store.close();
+  }
+
+  const restarted = new SingleUserOAuthProvider(enabled, mcpUrl, stateDir);
+  try {
+    const restored = await restarted.clientsStore.getClient(client.client_id);
+    assert.ok(restored);
+    assert.equal(restored.client_secret_expires_at, 0);
+    const clientAuth = authenticateClient({ clientsStore: restarted.clientsStore });
+    async function authStatus(clientId: string, secret: string): Promise<string> {
+      return new Promise((resolve) => {
+        const request = { body: { client_id: clientId, client_secret: secret } } as Request;
+        const response = {
+          status() { return this; },
+          json({ error }: { error: string }) { resolve(error); },
+        } as unknown as Response;
+        void clientAuth(request, response, () => resolve("ok"));
+      });
+    }
+    assert.equal(await authStatus(legacy.client_id, metadata.client_secret), "invalid_client");
+    assert.equal(await authStatus(restored.client_id, "wrong-fixture-secret"), "invalid_client");
+    assert.equal(await authStatus(restored.client_id, metadata.client_secret), "ok");
+    await assert.rejects(restarted.exchangeRefreshToken(legacy, "fixture-refresh"), InvalidGrantError);
+    await assert.rejects(restarted.exchangeRefreshToken(restored, "fixture-refresh", ["extra"]), AccessDeniedError);
+    const refreshed = await restarted.exchangeRefreshToken(restored, "fixture-refresh");
+    assert.equal(refreshed.refresh_token, "fixture-refresh");
+    const retried = await restarted.exchangeRefreshToken(restored, "fixture-refresh");
+    assert.equal(retried.refresh_token, refreshed.refresh_token);
+    assert.notEqual(retried.access_token, refreshed.access_token);
+    const verified = await restarted.verifyAccessToken(refreshed.access_token);
+    assert.equal(verified.clientId, client.client_id);
+
+    const readback = new SqliteOAuthStore(stateDir);
+    try {
+      const grant = readback.getRefreshToken(hashToken("fixture-refresh"));
+      assert.ok(grant && grant.expiresAt >= now + config.refreshTokenTtlSeconds);
+      assert.deepEqual(grant.scopes, ["devspace"]);
+      assert.equal(grant.resource, mcpUrl.href);
+    } finally {
+      readback.close();
+    }
+    await restarted.revokeToken(restored, { token: "fixture-refresh" });
+    await assert.rejects(restarted.exchangeRefreshToken(restored, "fixture-refresh"), InvalidGrantError);
+  } finally {
+    restarted.close();
+  }
 }

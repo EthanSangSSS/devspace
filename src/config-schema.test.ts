@@ -33,6 +33,17 @@ assert.equal(preservedAgyPolicy.agyDelegation.effort, "\tmedium ");
 assert.equal(preservedAgyPolicy.agyDelegation.compatibleVersions, " >=1.1.22 <2.0.0 ");
 assert.equal(preservedAgyPolicy.agyDelegation.guiForegroundPolicy, "allow-restore");
 
+const allowedOrigin = "https://oauth-redirect.googleusercontent.com";
+assert.deepEqual(devspaceConfigSchema.parse({ configVersion: 1 }).oauth.persistentLinkingRedirectOrigins, []);
+assert.deepEqual(devspaceConfigSchema.parse({
+  configVersion: 1, oauth: { persistentLinkingRedirectOrigins: [allowedOrigin] },
+}).oauth.persistentLinkingRedirectOrigins, [allowedOrigin]);
+for (const origin of ["invalid", "http://example.org", `${allowedOrigin}/r/`, `https://user@${new URL(allowedOrigin).hostname}`]) {
+  assert.throws(() => devspaceConfigSchema.parse({
+    configVersion: 1, oauth: { persistentLinkingRedirectOrigins: [origin] },
+  }), /Use an exact HTTPS origin|Invalid URL/);
+}
+
 const generatedSchema = `${JSON.stringify(devspaceConfigJsonSchema(), null, 2)}\n`;
 const committedSchema = readFileSync(
   new URL("../schema/v1/devspace.schema.json", import.meta.url),

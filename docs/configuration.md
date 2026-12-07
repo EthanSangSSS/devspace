@@ -77,6 +77,7 @@ Run `devspace init` to create both files. `devspace config set publicBaseUrl
     "refreshTokenTtlSeconds": 2592000,
     "scopes": ["devspace"],
     "allowedRedirectHosts": ["chatgpt.com", "localhost", "127.0.0.1"],
+    "persistentLinkingRedirectOrigins": [],
   },
 }
 ```
@@ -84,6 +85,25 @@ Run `devspace init` to create both files. `devspace config set publicBaseUrl
 Omitted sections and keys use the defaults shown above. An empty
 `workspaces.allowedRoots` uses the current working directory. Unknown keys are
 rejected so spelling mistakes cannot silently alter behavior.
+
+### Persistent OAuth linking
+
+`oauth.persistentLinkingRedirectOrigins` defaults to an empty list. To opt in,
+list the exact HTTPS origins (no path) for one trusted integration. Its
+registered redirect hostnames must also be allowed by
+`oauth.allowedRedirectHosts`; this setting does not expand that allowlist.
+Only new `client_secret_post` registrations whose callbacks all match the opt-in
+origins use this policy. Reconnect once to create a new registration; the
+server does not change an existing client's registration.
+
+The client continues to authenticate with its secret, but the registration
+advertises no fixed secret expiry. A successful refresh extends the existing
+refresh grant's idle expiry and returns the same refresh token, consistent with
+[Google Persistent Linking](https://developers.google.com/connected-apps/mcp/oauth#google_account_linking_configuration_requirements).
+The normal access lifetime, idle refresh lifetime, scope and resource checks,
+and token revocation still apply. Other OAuth clients keep the default behavior.
+Clearing the list restores the original SDK expiry and refresh rotation;
+already-issued access tokens retain their original expiry.
 
 ### Moving managed worktrees without breaking older sessions
 

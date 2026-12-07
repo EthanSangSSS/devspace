@@ -78,6 +78,11 @@ const oauthConfigSchema = z.object({
     "localhost",
     "127.0.0.1",
   ]),
+  persistentLinkingRedirectOrigins: z.array(z.url().refine((value) => {
+    const url = URL.parse(value);
+    return url?.protocol === "https:" && url.origin === value;
+  }, "Use an exact HTTPS origin without a path")).default([])
+    .describe("Opt-in origins for persistent linking of newly registered confidential clients."),
 }).strict().prefault({});
 
 export const devspaceConfigSchema = z.object({
