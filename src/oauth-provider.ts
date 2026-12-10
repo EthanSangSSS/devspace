@@ -18,6 +18,7 @@ export interface OAuthConfig {
   refreshTokenTtlSeconds: number;
   scopes: string[];
   allowedRedirectHosts: string[];
+  persistentLinkingRedirectOrigins?: string[];
 }
 
 interface AuthorizationCodeRecord {
@@ -124,7 +125,9 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   ) {
     this.resourceServerUrl = resourceUrlFromServerUrl(resourceServerUrl);
     this.oauthStore = new SqliteOAuthStore(stateDir);
-    this.clientsStore = new SqliteOAuthClientsStore(this.oauthStore, config.allowedRedirectHosts);
+    this.clientsStore = new SqliteOAuthClientsStore(
+      this.oauthStore, config.allowedRedirectHosts, config.persistentLinkingRedirectOrigins,
+    );
   }
 
   async authorize(
@@ -232,6 +235,8 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       requestedScopes,
       resource ?? (record.resource ? new URL(record.resource) : undefined),
       refreshTokenHash,
+      client.token_endpoint_auth_method === "client_secret_post" &&
+        client.client_secret && client.client_secret_expires_at === 0 ? refreshToken : undefined,
     );
   }
 
@@ -276,10 +281,11 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     scopes: string[],
     resource?: URL,
     consumedRefreshTokenHash?: string,
+    reusableRefreshToken?: string,
   ): OAuthTokens {
     const now = Math.floor(Date.now() / 1000);
     const accessToken = randomToken();
-    const refreshToken = randomToken();
+    const refreshToken = reusableRefreshToken ?? randomToken();
     const accessExpiresAt = now + this.config.accessTokenTtlSeconds;
     const refreshExpiresAt = now + this.config.refreshTokenTtlSeconds;
 

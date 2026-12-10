@@ -78,6 +78,7 @@ export function loadConfig(
       refreshTokenTtlSeconds: stored.oauth.refreshTokenTtlSeconds,
       scopes: stored.oauth.scopes,
       allowedRedirectHosts: stored.oauth.allowedRedirectHosts,
+      persistentLinkingRedirectOrigins: stored.oauth.persistentLinkingRedirectOrigins,
     },
     allowedRoots: normalizePaths(stored.workspaces.allowedRoots, [process.cwd()]),
     allowedHosts: normalizeAllowedHosts(derivedAllowedHosts),

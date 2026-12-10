@@ -25,6 +25,10 @@ export interface PersistedTokenPair {
   refreshToken: PersistedRefreshTokenRecord;
 }
 
+type StoredOAuthClient = OAuthClientInformationFull & {
+  devspacePersistentLinking?: true;
+};
+
 function redirectHostAllowed(redirectUri: string, allowedHosts: string[]): boolean {
   let parsed: URL;
   try {
@@ -47,17 +51,18 @@ export class SqliteOAuthStore {
     this.deleteExpiredTokens(Math.floor(Date.now() / 1000));
   }
 
-  getClient(clientId: string): OAuthClientInformationFull | undefined {
+  getClient(clientId: string): StoredOAuthClient | undefined {
     const row = this.database.sqlite
       .prepare("select client_json from oauth_clients where client_id = ?")
       .get(clientId) as { client_json: string } | undefined;
 
-    return row ? (JSON.parse(row.client_json) as OAuthClientInformationFull) : undefined;
+    return row ? (JSON.parse(row.client_json) as StoredOAuthClient) : undefined;
   }
 
   registerClient(
     client: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at">,
     allowedRedirectHosts: string[],
+    persistentLinking = false,
   ): OAuthClientInformationFull {
     if (client.redirect_uris.length === 0 || !client.redirect_uris.every((uri) => redirectHostAllowed(String(uri), allowedRedirectHosts))) {
       throw new InvalidRequestError("Client redirect_uri is not allowed for this DevSpace server");
@@ -73,9 +78,13 @@ export class SqliteOAuthStore {
       response_types: client.response_types ?? ["code"],
     };
 
+    // Keep the original SDK expiry in storage so older releases restore the bounded policy.
+    const stored: StoredOAuthClient = {
+      ...registered, devspacePersistentLinking: persistentLinking ? true : undefined,
+    };
     this.database.sqlite
       .prepare("insert into oauth_clients (client_id, client_json, issued_at) values (?, ?, ?)")
-      .run(registered.client_id, JSON.stringify(registered), now);
+      .run(registered.client_id, JSON.stringify(stored), now);
 
     return registered;
   }
@@ -144,6 +153,21 @@ export class SqliteOAuthStore {
   saveTokenPair(pair: PersistedTokenPair, consumedRefreshTokenHash?: string): boolean {
     const save = this.database.sqlite.transaction(() => {
       if (consumedRefreshTokenHash) {
+        if (consumedRefreshTokenHash === pair.refreshTokenHash) {
+          // Renew only an existing grant using the current TTL; revoked or expired tokens cannot be reinserted.
+          const result = this.database.sqlite.prepare(
+            `update oauth_refresh_tokens set expires_at = ?
+             where token_hash = ? and client_id = ? and expires_at >= ?`,
+          ).run(
+            pair.refreshToken.expiresAt,
+            consumedRefreshTokenHash,
+            pair.refreshToken.clientId,
+            Math.floor(Date.now() / 1000),
+          );
+          if (result.changes !== 1) return false;
+          this.saveAccessToken(pair.accessTokenHash, pair.accessToken);
+          return true;
+        }
         const result = this.database.sqlite
           .prepare("delete from oauth_refresh_tokens where token_hash = ?")
           .run(consumedRefreshTokenHash);
@@ -193,6 +217,7 @@ export class SqliteOAuthClientsStore implements OAuthRegisteredClientsStore {
   constructor(
     private readonly store: SqliteOAuthStore,
     private readonly allowedRedirectHosts: string[],
+    private readonly persistentLinkingRedirectOrigins: string[] = [],
   ) {}
 
   getClient(clientId: string): OAuthClientInformationFull | undefined {
@@ -200,13 +225,31 @@ export class SqliteOAuthClientsStore implements OAuthRegisteredClientsStore {
     if (!client?.redirect_uris.length || !client.redirect_uris.every((uri) => redirectHostAllowed(String(uri), this.allowedRedirectHosts))) {
       return undefined;
     }
-    return client;
+    const { devspacePersistentLinking, ...registered } = client;
+    return devspacePersistentLinking && this.allowsPersistentLinking(registered)
+      ? { ...registered, client_secret_expires_at: 0 }
+      : registered;
   }
 
   registerClient(
     client: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at">,
   ): OAuthClientInformationFull {
-    return this.store.registerClient(client, this.allowedRedirectHosts);
+    const persistentLinking = this.allowsPersistentLinking(client);
+    const registered = this.store.registerClient(client, this.allowedRedirectHosts, persistentLinking);
+    return persistentLinking ? { ...registered, client_secret_expires_at: 0 } : registered;
+  }
+
+  private allowsPersistentLinking(
+    client: Pick<OAuthClientInformationFull, "redirect_uris" | "token_endpoint_auth_method" | "client_secret" | "client_secret_expires_at">,
+  ): boolean {
+    return client.token_endpoint_auth_method === "client_secret_post" &&
+      Boolean(client.client_secret) && (client.client_secret_expires_at ?? 0) > 0 &&
+      client.redirect_uris.length > 0 &&
+      client.redirect_uris.every((uri) => {
+        const parsed = URL.parse(uri);
+        return parsed?.protocol === "https:" &&
+          this.persistentLinkingRedirectOrigins.includes(parsed.origin);
+      });
   }
 }
 

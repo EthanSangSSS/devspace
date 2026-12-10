@@ -327,6 +327,10 @@ transaction kernel-lock state, when applicable
 
 Do not use blanket backup copies, blind `bootout`, blind process kills, or blind `launchctl enable` as shortcuts.
 
+### Cross-version config rollback
+
+Because DevSpace validates `config.jsonc` with strict schemas, an older release rejects keys introduced by a newer release even when set to an empty default (for example `"persistentLinkingRedirectOrigins": []` under `oauth`). Before starting an older binary or rolling back across a config-schema addition, remove the newer keys from `config.jsonc` or restore a verified pre-upgrade config backup first.
+
 ### Canonical committed but service not running
 
 1. Read the current canonical hash and entrypoint.
