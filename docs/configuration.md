@@ -97,13 +97,19 @@ origins use this policy. Reconnect once to create a new registration; the
 server does not change an existing client's registration.
 
 The client continues to authenticate with its secret, but the registration
-advertises no fixed secret expiry. A successful refresh extends the existing
-refresh grant's idle expiry and returns the same refresh token, consistent with
+advertises no fixed secret expiry. A successful refresh recomputes the existing
+refresh grant's idle expiry from the current `oauth.refreshTokenTtlSeconds` and
+returns the same refresh token, consistent with
 [Google Persistent Linking](https://developers.google.com/connected-apps/mcp/oauth#google_account_linking_configuration_requirements).
 The normal access lifetime, idle refresh lifetime, scope and resource checks,
 and token revocation still apply. Other OAuth clients keep the default behavior.
-Clearing the list restores the original SDK expiry and refresh rotation;
-already-issued access tokens retain their original expiry.
+Clearing `oauth.persistentLinkingRedirectOrigins` to `[]` disables the policy
+on this release and restores the original SDK expiry and refresh rotation;
+already-issued access tokens retain their original expiry. Because older
+DevSpace releases strictly reject unknown `oauth` keys (including
+`"persistentLinkingRedirectOrigins": []`), remove the
+`persistentLinkingRedirectOrigins` key from `config.jsonc` or restore a
+pre-upgrade config backup before starting an older release.
 
 ### Moving managed worktrees without breaking older sessions
 

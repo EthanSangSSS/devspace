@@ -315,6 +315,7 @@ async function testConfidentialPersistentLinking(stateDir: string): Promise<void
     store.close();
   }
 
+  let longExpiresAt = 0;
   const restarted = new SingleUserOAuthProvider(enabled, mcpUrl, stateDir);
   try {
     const restored = await restarted.clientsStore.getClient(client.client_id);
@@ -348,14 +349,44 @@ async function testConfidentialPersistentLinking(stateDir: string): Promise<void
     try {
       const grant = readback.getRefreshToken(hashToken("fixture-refresh"));
       assert.ok(grant && grant.expiresAt >= now + config.refreshTokenTtlSeconds);
+      longExpiresAt = grant.expiresAt;
       assert.deepEqual(grant.scopes, ["devspace"]);
       assert.equal(grant.resource, mcpUrl.href);
     } finally {
       readback.close();
     }
-    await restarted.revokeToken(restored, { token: "fixture-refresh" });
-    await assert.rejects(restarted.exchangeRefreshToken(restored, "fixture-refresh"), InvalidGrantError);
   } finally {
     restarted.close();
+  }
+
+  const shorterTtlSeconds = 86400;
+  const shortened = new SingleUserOAuthProvider(
+    { ...enabled, refreshTokenTtlSeconds: shorterTtlSeconds }, mcpUrl, stateDir,
+  );
+  try {
+    const restored = await shortened.clientsStore.getClient(client.client_id);
+    assert.ok(restored);
+    const beforeRefresh = Math.floor(Date.now() / 1000);
+    const tightened = await shortened.exchangeRefreshToken(restored, "fixture-refresh");
+    const afterRefresh = Math.floor(Date.now() / 1000);
+    assert.equal(tightened.refresh_token, "fixture-refresh");
+
+    const readback = new SqliteOAuthStore(stateDir);
+    try {
+      const grant = readback.getRefreshToken(hashToken("fixture-refresh"));
+      assert.ok(grant);
+      assert.ok(grant.expiresAt >= beforeRefresh + shorterTtlSeconds);
+      assert.ok(grant.expiresAt <= afterRefresh + shorterTtlSeconds);
+      assert.ok(grant.expiresAt < longExpiresAt);
+      assert.deepEqual(grant.scopes, ["devspace"]);
+      assert.equal(grant.resource, mcpUrl.href);
+    } finally {
+      readback.close();
+    }
+
+    await shortened.revokeToken(restored, { token: "fixture-refresh" });
+    await assert.rejects(shortened.exchangeRefreshToken(restored, "fixture-refresh"), InvalidGrantError);
+  } finally {
+    shortened.close();
   }
 }

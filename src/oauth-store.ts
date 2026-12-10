@@ -154,9 +154,9 @@ export class SqliteOAuthStore {
     const save = this.database.sqlite.transaction(() => {
       if (consumedRefreshTokenHash) {
         if (consumedRefreshTokenHash === pair.refreshTokenHash) {
-          // Renew only an existing grant; a revoked or expired token cannot be reinserted.
+          // Renew only an existing grant using the current TTL; revoked or expired tokens cannot be reinserted.
           const result = this.database.sqlite.prepare(
-            `update oauth_refresh_tokens set expires_at = max(expires_at, ?)
+            `update oauth_refresh_tokens set expires_at = ?
              where token_hash = ? and client_id = ? and expires_at >= ?`,
           ).run(
             pair.refreshToken.expiresAt,
